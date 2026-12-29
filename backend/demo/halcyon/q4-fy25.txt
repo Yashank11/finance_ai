@@ -1,0 +1,62 @@
+Halcyon Robotics, Inc. (HLCN) Q4 FY2025 Earnings Call — FICTIONAL DEMO TRANSCRIPT
+
+Prepared Remarks:
+
+Operator
+Good afternoon, and welcome to the Halcyon Robotics fourth quarter fiscal 2025 earnings conference call. All participants are in a listen-only mode. I would now like to turn the call over to Maya Okafor, Vice President of Investor Relations.
+
+Maya Okafor -- Vice President, Investor Relations
+Thank you, operator. Joining me today are Daniel Reyes, our Chief Executive Officer, and Priya Natarajan, our Chief Financial Officer. Today's remarks include forward-looking statements that are subject to risks and uncertainties. With that, I'll turn the call over to Daniel.
+
+Daniel Reyes -- Chief Executive Officer
+Thank you, Maya, and good afternoon, everyone. Q4 was a record quarter for Halcyon. Revenue grew 26% year over year to $372 million, and we closed the year at $1.33 billion, up 31%. We shipped 4,180 autonomous mobile robots in the quarter, a record, and our fleet software attach rate reached 71%.
+
+Demand is strong across every region. We signed 14 new enterprise logistics customers, including two of the five largest grocery distributors in North America. Our backlog ended the year at $1.04 billion, up 38% from a year ago.
+
+We are confident in the year ahead. Our second-generation picking arm is in full production, our supply chain is stable, and we have clear visibility into first-half deliveries. We will keep investing in the platform, and we will do it with discipline.
+
+Priya Natarajan -- Chief Financial Officer
+Thank you, Daniel. Gross margin was 41.7% in the quarter, up 80 basis points sequentially, driven by software mix and lower component costs. Operating income was $35 million, a margin of 9.4%. Net income was $26 million, or $0.22 per diluted share.
+
+Turning to guidance. For the first quarter, we expect revenue between $385 million and $400 million. We expect gross margin to expand to approximately 42.5% as the new arm ramps. We expect operating expenses to remain roughly flat sequentially. And we expect to be free cash flow positive in the second half of 2026.
+
+Questions & Answers:
+
+Operator
+Our first question comes from Tom Hadley with Granite Peak Securities.
+
+Tom Hadley -- Granite Peak Securities -- Analyst
+Congratulations on the quarter. Can you quantify how much of the gross margin expansion came from software mix versus component costs?
+
+Priya Natarajan -- Chief Financial Officer
+Sure, Tom. Of the 80 basis points of sequential expansion, roughly 50 basis points came from software mix and 30 basis points from component costs, mainly lidar and battery packs where we renegotiated contracts in October.
+
+Operator
+Our next question comes from Lena Fischer with Northgate Capital Markets.
+
+Lena Fischer -- Northgate Capital Markets -- Analyst
+Thanks. Backlog is up 38%. How much of that backlog converts to revenue in the next twelve months?
+
+Daniel Reyes -- Chief Executive Officer
+About 70% of the $1.04 billion backlog is scheduled to ship within twelve months. The remainder is multi-year fleet software contracts that we recognize ratably.
+
+Operator
+Our next question comes from Arjun Mehta with Bellmore & Co.
+
+Arjun Mehta -- Bellmore & Co. -- Analyst
+How concentrated is the customer base? What share of revenue came from your largest customer this year?
+
+Priya Natarajan -- Chief Financial Officer
+Our largest customer was 24% of fiscal 2025 revenue, down from 29% the year before. No other customer was above 10%.
+
+Operator
+Our next question comes from Sofia Lindqvist with Harbor Ridge Research.
+
+Sofia Lindqvist -- Harbor Ridge Research -- Analyst
+On cash flow, what drives the move to free cash flow positive in the second half?
+
+Priya Natarajan -- Chief Financial Officer
+Three things. Capital expenditure on the new assembly line ends in the second quarter, inventory normalizes as the old arm sells through, and working capital improves as we move larger customers to quarterly billing.
+
+Operator
+This concludes our question-and-answer session. Thank you for joining today's call.

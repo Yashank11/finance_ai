@@ -1,9 +1,15 @@
-fastapi==0.110.0
-uvicorn[standard]==0.28.0
-requests==2.31.0
-beautifulsoup4==4.12.3
-yfinance==0.2.37
-numpy==1.26.4
-scikit-learn==1.4.1.post1
-pypdf==4.1.0
-python-multipart==0.0.9
+# Tested with Python 3.13. Lower bounds are the versions Tell was built against.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+python-dotenv>=1.0
+python-multipart>=0.0.9
+requests>=2.32
+truststore>=0.9          # use the OS certificate store (corporate TLS inspection)
+certifi
+yfinance>=1.0
+curl_cffi>=0.7           # yfinance's HTTP client
+numpy>=2.1
+scikit-learn>=1.5
+pypdf>=5.0
+beautifulsoup4>=4.12

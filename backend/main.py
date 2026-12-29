@@ -1,332 +1,372 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+"""Tell — cross-examine the earnings call.
+
+Everything the API returns is either observed (Yahoo Finance; a transcript the user filed) or computed
+from it by rules shown alongside the result. The few AI-written parts (the brief, answers in "Ask the
+record", suggested local peers) say which model wrote them, and every quotation in them is checked
+against the transcript by the notary before it is shown.
+"""
+from __future__ import annotations
+
+import io
 import logging
-import json
-from pypdf import PdfReader
-from io import BytesIO
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
+
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-from services.live_fetcher import LiveFinanceService
-from services.analyzer import FinancialAnalyzer
-from services.vector_search import VectorSearchRAG
-from services.gemini_client import GeminiClient
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from services import brief as brief_svc  # noqa: E402
+from services import cross, demo, linguistics, llm, market, net, notary, record, seismograph, simulate, store  # noqa: E402
+from services import transcript as T  # noqa: E402
 
-app = FastAPI(title="AI Earnings Call Analyst Backend")
+net.install()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("tell")
 
-# Enable CORS for local react frontend development
+app = FastAPI(title="Tell", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[o.strip() for o in os.getenv("TELL_ORIGINS", "http://localhost:5211,http://127.0.0.1:5211").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# In-memory caches
-company_cache = {}
-rag_cache = {}
-watchlist = [
-    {"company_name": "NVIDIA", "ticker": "NVDA", "last_quarter": "Q1 FY26", "status": "Stable"},
-    {"company_name": "Tata Motors", "ticker": "TATAMOTORS.NS", "last_quarter": "Q4 FY25", "status": "Review required"}
-]
+MAX_UPLOAD = 6 * 1024 * 1024
 
-class CompanyQuery(BaseModel):
-    company_name: str
 
-class SimulationQuery(BaseModel):
-    revenue: float
-    margin: float
-    growth_shift: float
-    margin_shift: float
-    volatility: float = 0.05
-    num_paths: int = 500
-
-class ChatQuery(BaseModel):
-    company_name: str
-    message: str
-
-@app.get("/")
-def read_root():
-    return {"status": "healthy", "service": "AI Earnings Call Analyst"}
-
-@app.post("/api/company/analyze")
-async def analyze_company(query: CompanyQuery):
-    name_key = query.company_name.lower().strip()
-    
-    # Check cache first to avoid rate-limiting and make UI fast
-    if name_key in company_cache:
-        logger.info(f"Returning cached analysis for: {query.company_name}")
-        return company_cache[name_key]
-        
+def _bundle(ticker: str, refresh: bool = False) -> dict:
     try:
-        logger.info(f"Gathering live analysis for: {query.company_name}")
-        analysis_data = LiveFinanceService.gather_company_analysis(query.company_name)
-        company_cache[name_key] = analysis_data
-        
-        # Instantiate RAG index in background cache
-        rag_cache[name_key] = VectorSearchRAG(analysis_data.get("quarters", []))
-        
-        return analysis_data
-    except Exception as e:
-        logger.error(f"Error analyzing company: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to analyze company {query.company_name}: {str(e)}")
+        return record.bundle(ticker, refresh)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
 
-@app.post("/api/company/cluster_questions")
-async def cluster_questions(query: CompanyQuery):
-    name_key = query.company_name.lower().strip()
-    if name_key not in company_cache:
-        # Try to run analysis first
-        await analyze_company(query)
-        
-    data = company_cache.get(name_key, {})
-    quarters = data.get("quarters", [])
-    
+
+# ---------------------------------------------------------------- basics
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "llm": llm.configured(), "demo": demo.TICKER}
+
+
+@app.get("/api/search")
+def search(q: str = Query(..., min_length=1, max_length=60)):
+    out = market.search(q)
+    if re.search(r"demo|halcyon|hlcn", q, re.I):
+        out.insert(0, {"symbol": demo.TICKER, "name": "Halcyon Robotics (fictional demo)", "exchange": "Demo", "sector": "Industrials", "industry": "Warehouse automation"})
+    return {"results": out}
+
+
+def _call_summary(c: dict, led: dict | None) -> dict:
+    m = c["meta"]
+    made = [p for p in (led or {}).get("items", []) if p["made_in"] == m["id"]]
+    return {
+        **m,
+        "turns": len(c["parsed"]["turns"]), "pages": c["parsed"]["pages"], "has_qa": c["parsed"]["has_qa"],
+        "gap": c["lang"]["gap"], "cross": c["cross_summary"], "promises": len(made),
+        "people": [p for p in c["parsed"]["people"] if p["role"] != "operator"],
+    }
+
+
+@app.get("/api/case/{ticker}")
+def case(ticker: str, refresh: bool = False):
+    b = _bundle(ticker, refresh)
+    c = b["case"]
+    ev = b["seismo"]
+    led = b["ledger"]
+    return {
+        **{k: c[k] for k in ("ticker", "fictional", "source", "fetched_at", "profile", "quarters", "annual", "prices", "earnings", "estimates", "news", "gaps")},
+        "forensics": b["forensics"],
+        "seismograph": {"events": ev, "summary": seismograph.summary(ev), "upcoming": seismograph.upcoming(c)},
+        "calls": [_call_summary(x, led) for x in b["calls"]],
+        "call_errors": b["errors"],
+        "ledger": {k: led[k] for k in ("credibility", "counts", "by_metric")} if led else None,
+        "watched": any(w["ticker"] == c["ticker"] for w in store.watchlist()),
+    }
+
+
+# ---------------------------------------------------------------- transcripts
+
+def _extract_text(name: str, data: bytes) -> str:
+    low = name.lower()
+    if low.endswith(".pdf"):
+        from pypdf import PdfReader
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            return "\n".join((p.extract_text() or "") for p in reader.pages)
+        except Exception as e:
+            raise HTTPException(422, f"Couldn't read that PDF ({type(e).__name__}).")
+    if low.endswith((".html", ".htm")):
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(data, "html.parser")
+        for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
+            tag.decompose()
+        return soup.get_text("\n")
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise HTTPException(422, "Couldn't decode that file as text.")
+
+
+@app.post("/api/case/{ticker}/transcripts")
+async def add_transcript(ticker: str, quarter: str = Form(...), call_date: str | None = Form(None), label: str | None = Form(None),
+                         text: str | None = Form(None), file: UploadFile | None = File(None)):
+    source = "pasted text"
+    if file is not None and file.filename:
+        data = await file.read(MAX_UPLOAD + 1)
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "File is larger than 6 MB.")
+        text = _extract_text(file.filename, data)
+        source = f"file: {os.path.basename(file.filename)[:80]}"
+    if not text or len(text.strip()) < 200:
+        raise HTTPException(422, "Paste or upload the full transcript (at least a few paragraphs).")
+    text = re.sub(r"[ \t]+\n", "\n", text.replace("\x00", ""))
     try:
-        clusters = FinancialAnalyzer.cluster_analyst_questions(quarters)
-        return {"clusters": clusters}
-    except Exception as e:
-        logger.error(f"Error clustering questions: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to cluster analyst questions: {str(e)}")
-
-@app.post("/api/company/simulate")
-async def simulate_earnings(query: SimulationQuery):
+        parsed = T.parse(text)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     try:
-        results = FinancialAnalyzer.run_earnings_simulation(
-            revenue=query.revenue,
-            margin=query.margin,
-            growth_shift=query.growth_shift,
-            margin_shift=query.margin_shift,
-            volatility=query.volatility,
-            num_paths=query.num_paths
-        )
-        return results
-    except Exception as e:
-        logger.error(f"Error running simulation: {e}")
-        raise HTTPException(status_code=500, detail=f"Simulation failed: {str(e)}")
+        meta = store.add_transcript(ticker, text, quarter, call_date or None, label, source)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    record.invalidate(ticker)
+    return {"ok": True, "transcript": meta, "turns": len(parsed["turns"]), "speakers": [p["name"] for p in parsed["people"]], "has_qa": parsed["has_qa"]}
 
-@app.post("/api/company/chat")
-async def chat_with_transcript(query: ChatQuery):
-    name_key = query.company_name.lower().strip()
-    if name_key not in company_cache:
-        raise HTTPException(status_code=400, detail="Company analysis has not been loaded yet. Please select or search the company first.")
-        
-    # Lazy load or fetch RAG index
-    if name_key not in rag_cache:
-        data = company_cache[name_key]
-        rag_cache[name_key] = VectorSearchRAG(data.get("quarters", []))
-        
-    rag = rag_cache[name_key]
-    
+
+@app.delete("/api/case/{ticker}/transcripts/{tid}")
+def delete_transcript(ticker: str, tid: str):
+    if not store.delete_transcript(ticker, tid):
+        raise HTTPException(404, "No such transcript (the demo case is read-only).")
+    record.invalidate(ticker)
+    return {"ok": True}
+
+
+def _line_marks(parsed: dict) -> list[dict]:
+    resolved = {t["i"]: linguistics.resolve(t["_marks"]) for t in parsed["turns"]}
+    out = []
+    for ln in parsed["lines"]:
+        item = {k: ln[k] for k in ("n", "page", "line", "kind", "text", "turn", "indent")}
+        if ln["kind"] == "text":
+            ms = []
+            for m in resolved[ln["turn"]]:
+                if m["e"] <= ln["start"] or m["s"] >= ln["end"]:
+                    continue
+                ms.append([max(0, m["s"] - ln["start"]), min(ln["end"], m["e"]) - ln["start"], m["k"]])
+            item["marks"] = ms
+        out.append(item)
+    return out
+
+
+@app.get("/api/case/{ticker}/transcripts/{tid}")
+def get_transcript(ticker: str, tid: str):
+    b = _bundle(ticker)
+    c = next((x for x in b["calls"] if x["meta"]["id"] == tid), None)
+    if not c:
+        raise HTTPException(404, "No such transcript.")
+    p = c["parsed"]
+    turns = [{k: t[k] for k in ("i", "speaker", "title", "firm", "role", "section", "cite", "first_line", "last_line", "words", "m")} for t in p["turns"]]
+    made = [x for x in (b["ledger"] or {}).get("items", []) if x["made_in"] == tid or any(r["made_in"] == tid for r in x["reaffirmed"])]
+    return {
+        "meta": c["meta"], "title": p["title"], "pages": p["pages"], "lines": _line_marks(p), "turns": turns,
+        "people": p["people"], "lang": c["lang"], "cross": c["cross"], "cross_summary": c["cross_summary"], "promises": made,
+        "top": {k: linguistics.top_phrases(p["turns"], k) for k in ("hedge", "deflect", "certainty")},
+    }
+
+
+@app.get("/api/case/{ticker}/testimony")
+def testimony(ticker: str):
+    b = _bundle(ticker)
+    calls = []
+    for c in b["calls"]:
+        lang = c["lang"]
+        calls.append({
+            "id": c["meta"]["id"], "label": c["meta"].get("label"), "quarter": c["meta"].get("quarter"), "call_date": c["meta"].get("call_date"),
+            "prepared": lang["prepared"], "qa": lang["qa"], "gap": lang["gap"], "speakers": lang["speakers"],
+            "cross": c["cross_summary"],
+            "top": {k: linguistics.top_phrases(c["parsed"]["turns"], k, n=6) for k in ("hedge", "deflect", "certainty")},
+        })
+    exam = [{**x, "transcript": c["meta"]["id"], "transcript_label": c["meta"].get("label")} for c in b["calls"] for x in c["cross"]]
+    return {"calls": calls, "cross": exam, "ledger": b["ledger"], "errors": b["errors"]}
+
+
+# ---------------------------------------------------------------- AI, held to the record
+
+class AskBody(BaseModel):
+    question: str = Field(..., min_length=3, max_length=500)
+
+
+@app.post("/api/case/{ticker}/ask")
+def ask(ticker: str, body: AskBody):
+    b = _bundle(ticker)
+    from services import rag
+    name = (b["case"].get("profile") or {}).get("name") or b["case"]["ticker"]
+    return rag.ask(body.question, b["index"], b["records"], name, record.facts(b), record.rulings(b))
+
+
+class VerifyBody(BaseModel):
+    quote: str = Field(..., min_length=8, max_length=1500)
+    speaker: str | None = Field(None, max_length=80)
+
+
+@app.post("/api/case/{ticker}/verify")
+def verify(ticker: str, body: VerifyBody):
+    """The notary desk: did they really say that? Checks any quote — from a headline, a tweet, a note — against the filed calls."""
+    b = _bundle(ticker)
+    if not b["records"]:
+        raise HTTPException(409, "File at least one transcript for this company first.")
+    return notary.verify(body.quote, b["records"], speaker=body.speaker)
+
+
+def _sig(b: dict) -> str:
+    import hashlib
+    return hashlib.sha1(("|".join(c["meta"]["id"] for c in b["calls"]) + b["case"]["fetched_at"][:13]).encode()).hexdigest()
+
+
+@app.get("/api/case/{ticker}/brief")
+def get_brief(ticker: str):
+    b = _bundle(ticker)
+    return {"brief": brief_svc.cached(ticker, _sig(b)), "facts": record.facts(b)}
+
+
+class BriefBody(BaseModel):
+    refresh: bool = False
+
+
+@app.post("/api/case/{ticker}/brief")
+def make_brief(ticker: str, body: BriefBody):
+    b = _bundle(ticker)
+    sig = _sig(b)
+    if not body.refresh:
+        hit = brief_svc.cached(ticker, sig)
+        if hit:
+            return {"brief": hit, "facts": record.facts(b)}
+    facts = record.facts(b)
     try:
-        response = rag.query(query.message)
-        return response
-    except Exception as e:
-        logger.error(f"Error in RAG chat: {e}")
-        raise HTTPException(status_code=500, detail=f"Chat query failed: {str(e)}")
+        return {"brief": brief_svc.write(ticker, b, facts, sig), "facts": facts}
+    except llm.LLMUnavailable as e:
+        raise HTTPException(503, f"No language model is available right now ({e}). Everything else in the case file still works.")
 
-@app.post("/api/company/upload")
-async def upload_pdf_report(
-    file: UploadFile = File(...),
-    company_name: str = Form(...)
-):
-    try:
-        # Read PDF bytes
-        contents = await file.read()
-        pdf_file = BytesIO(contents)
-        reader = PdfReader(pdf_file)
-        
-        # Extract first 30 pages of text (cap to avoid token limits)
-        extracted_text = ""
-        for i in range(min(30, len(reader.pages))):
-            extracted_text += f"\n--- PAGE {i+1} ---\n" + reader.pages[i].extract_text()
-            
-        # Call Gemini to parse and structure this text into a standard quarter analysis
-        prompt = f"""
-        You are an AI financial data ingestion pipeline. We have extracted text from a PDF document uploaded for the company: "{company_name}".
-        Your task is to analyze this document and structure it as a standard quarter analysis in the format below.
-        Identify the company name, stock ticker, the specific quarter (e.g. Q1, Q2, Q3 or Q4) and year the PDF refers to.
-        
-        PDF Content Extract:
-        {extracted_text[:35000]} # Safe slice within model context limits
-        
-        Structure the output as a JSON object inside our standard "quarters" array format:
-        {{
-            "metadata": {{
-                "ticker": "UPLOAD",
-                "name": "{company_name}",
-                "currency": "USD",
-                "country": "US",
-                "sector": "Sector extracted from PDF",
-                "industry": "Industry extracted from PDF",
-                "summary": "Short business summary"
-            }},
-            "quarters": [
-                {{
-                    "quarter_label": "e.g. Q1",
-                    "date": "2025-05-28", // estimated date
-                    "revenue": 100000000, // Revenue if found, or estimate
-                    "revenue_growth": 12.5, // YoY or QoQ %
-                    "margin": 18.0, // Operating Margin %
-                    "net_income": 12000000,
-                    "confidence_score": 75, // score 0-100 based on tone
-                    "confidence_explanation": "Explanation based on the text.",
-                    "management_personality": {{
-                        "optimistic": 60,
-                        "defensive": 20,
-                        "aggressive": 10,
-                        "evasive": 10,
-                        "analytical": 70
-                    }},
-                    "ceo_remarks": "Summary of CEO comments found in the PDF.",
-                    "cfo_remarks": "Summary of CFO comments/financial highlights in the PDF.",
-                    "investor_presentation": [
-                        {{ "slide_title": "Slide Title", "slide_content": ["Bullet point 1", "Bullet point 2"] }}
-                    ],
-                    "quarterly_report_highlights": "Markdown summary of key highlights.",
-                    "bull_points": ["Bull point 1", "Bull point 2"],
-                    "bear_points": ["Bear point 1", "Bear point 2"],
-                    "risks": [
-                        {{
-                            "category": "Regulatory / Supply Chain / Debt / Customer Concentration",
-                            "risk_name": "Description of risk",
-                            "severity": "Medium",
-                            "discussion_frequency": 3,
-                            "quote": "Quote from text referring to risk"
-                        }}
-                    ],
-                    "analyst_qa": [
-                        {{
-                            "analyst_name": "General Analyst",
-                            "firm": "Research Firm",
-                            "question": "Simulated or extracted analyst concern from the text.",
-                            "answer": "Management's position.",
-                            "defensiveness_rating": 2,
-                            "concern_category": "Margins"
-                        }}
-                    ]
-                }}
-            ]
-        }}
-        
-        Ensure you only return valid JSON. Do not include markdown codeblocks or other wrapper texts.
-        """
-        
-        logger.info(f"Calling Gemini to parse PDF upload for {company_name}...")
-        parsed_data = GeminiClient.generate_json(prompt, "You are a financial PDF processing parser.")
-        
-        # Save in cache under unique key
-        name_key = f"upload_{company_name.lower().strip()}"
-        parsed_data["stock_history"] = [] # no historical chart for upload
-        
-        company_cache[name_key] = parsed_data
-        rag_cache[name_key] = VectorSearchRAG(parsed_data.get("quarters", []))
-        
-        return {
-            "status": "success",
-            "name_key": name_key,
-            "company_name": company_name,
-            "analysis": parsed_data
-        }
-    except Exception as e:
-        logger.error(f"Error parsing uploaded PDF: {e}")
-        raise HTTPException(status_code=500, detail=f"PDF ingestion failed: {str(e)}")
 
-# Watchlist endpoints
+# ---------------------------------------------------------------- line-up and scenarios
+
+@app.get("/api/case/{ticker}/peers")
+def peers(ticker: str, source: str = Query("yahoo", pattern="^(yahoo|ai)$")):
+    b = _bundle(ticker)
+    prof = b["case"].get("profile") or {}
+    if b["case"].get("fictional"):
+        return {"source": source, "note": "Halcyon is fictional, so it has no real peers. Shown: real listed warehouse-automation and robotics names for scale only.",
+                "peers": _snapshots(["SYM", "ROK", "ZBRA", "TER", "KION.DE"]), "self": demo.snapshot(b["case"])}
+    model = None
+    if source == "yahoo":
+        syms, industry = market.industry_peers(b["case"]["ticker"])
+        note = f"Largest companies Yahoo Finance lists in its “{industry}” industry." if syms else "Yahoo Finance has no industry list for this company."
+    else:
+        prompt = (f"List up to 6 listed companies that compete most directly with {prof.get('name')} ({b['case']['ticker']}), "
+                  f"industry: {prof.get('industry')}, country: {prof.get('country')}. Prefer companies listed on the same exchange. "
+                  "Use Yahoo Finance ticker symbols (e.g. TCS.NS, 7203.T, SAP.DE). Return JSON: {\"peers\": [{\"ticker\": str, \"why\": str}]}")
+        try:
+            data, res = llm.generate_json(prompt)
+        except llm.LLMUnavailable as e:
+            raise HTTPException(503, f"No language model is available right now ({e}).")
+        syms = [market.ticker_key(str(p.get("ticker", ""))) for p in (data.get("peers") or []) if isinstance(p, dict) and p.get("ticker")][:6]
+        model = f"{res.provider} · {res.model}"
+        note = "Peers suggested by a language model; each was looked up on Yahoo Finance and the figures are Yahoo's. Suggestions Yahoo doesn't know were dropped."
+    snaps = _snapshots(syms)
+    return {"source": source, "note": note, "model": model, "peers": snaps, "self": market.snapshot(b["case"]["ticker"]),
+            "dropped": [s for s in syms if s not in {x["ticker"] for x in snaps}]}
+
+
+def _snapshots(syms: list[str]) -> list[dict]:
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        res = list(ex.map(market.snapshot, syms))
+    return [r for r in res if r]
+
+
+class SimBody(BaseModel):
+    growth_shift: float = Field(0.0, ge=-30, le=30)
+    vol_mult: float = Field(1.0, ge=0.2, le=4)
+    margin_shift: float = Field(0.0, ge=-20, le=20)
+    mode: str = Field("sequential", pattern="^(sequential|seasonal)$")
+
+
+@app.post("/api/case/{ticker}/simulate")
+def run_sim(ticker: str, body: SimBody):
+    b = _bundle(ticker)
+    qs = b["case"].get("quarters") or []
+    guidance = None
+    if b["ledger"] and qs:
+        nxt = simulate._add_months(date.fromisoformat(qs[-1]["period_end"]), 3)
+        cands = [p for p in b["ledger"]["items"] if p["metric"] == "revenue" and p["kind"] == "range" and len(p["periods"]) == 1
+                 and abs((date.fromisoformat(p["periods"][0]) - nxt).days) <= 20]
+        guidance = cands[-1] if cands else None
+    return simulate.run(b["case"], guidance, body.growth_shift, body.vol_mult, body.margin_shift, body.mode)
+
+
+# ---------------------------------------------------------------- watchlist / docket
+
+class WatchBody(BaseModel):
+    ticker: str = Field(..., min_length=1, max_length=24)
+    name: str | None = Field(None, max_length=120)
+
+
 @app.get("/api/watchlist")
-def get_watchlist():
-    return watchlist
+def get_watch():
+    return {"items": store.watchlist()}
+
 
 @app.post("/api/watchlist")
-def add_to_watchlist(company: CompanyQuery):
-    # Resolve ticker to verify and save
-    try:
-        res = LiveFinanceService.resolve_ticker(company.company_name)
-        new_entry = {
-            "company_name": res["resolved_name"],
-            "ticker": res["ticker"],
-            "last_quarter": "Q1 FY26",
-            "status": "Stable"
-        }
-        # Check if already in watchlist
-        if not any(w["ticker"] == res["ticker"] for w in watchlist):
-            watchlist.append(new_entry)
-        return watchlist
-    except Exception as e:
-        # Fallback simple append
-        new_entry = {
-            "company_name": company.company_name,
-            "ticker": company.company_name.upper()[:4],
-            "last_quarter": "Q1",
-            "status": "Stable"
-        }
-        watchlist.append(new_entry)
-        return watchlist
+def add_watch(body: WatchBody):
+    return {"items": store.watch_add(body.ticker, body.name)}
+
 
 @app.delete("/api/watchlist/{ticker}")
-def delete_from_watchlist(ticker: str):
-    global watchlist
-    watchlist = [w for w in watchlist if w["ticker"].lower() != ticker.lower()]
-    return watchlist
+def del_watch(ticker: str):
+    return {"items": store.watch_remove(ticker)}
 
-@app.post("/api/watchlist/monitor")
-async def monitor_watchlist():
-    """
-    Simulates background monitoring check. Fires notifications when new earnings arrive.
-    """
-    alerts = []
-    
-    # We will simulate a new quarter release check for Tata Motors or NVIDIA
-    # and provide a detailed alert report
-    for w in watchlist:
-        company_name = w["company_name"]
-        ticker = w["ticker"]
-        
-        prompt = f"""
-        Simulate a background earnings release monitor event for:
-        Company: {company_name} ({ticker})
-        
-        Assume a brand new quarter's earnings report was just published.
-        Provide a JSON object detailing:
-        - "alert_triggered": true/false (randomly make it true for at least one company to trigger the monitoring demo)
-        - "title": "e.g. Tata Motors Earnings Released"
-        - "time": "2026-06-15 16:30"
-        - "key_changes": [
-            "Confidence score down 8%",
-            "Revenue beat estimates by 4%",
-            "Margin concerns increased due to commodity price pressure",
-            "Full year guidance reduced by 2%"
-        ]
-        - "alert_level": "High/Medium/Low"
-        
-        Return ONLY valid JSON.
-        """
-        try:
-            alert = GeminiClient.generate_json(prompt, "You are an automated financial crawler and alerts engine.")
-            if alert.get("alert_triggered"):
-                alerts.append(alert)
-        except Exception as e:
-            logger.error(f"Error running watchlist monitor alert simulation: {e}")
-            
-    # Fallback to guarantee an alert is triggered in the demo
-    if not alerts:
-        alerts.append({
-            "alert_triggered": True,
-            "title": "Tata Motors Q4 Earnings Released",
-            "time": "2026-06-15 16:30",
-            "key_changes": [
-                "Confidence score down 8% (from 78 to 70)",
-                "Revenue beat estimates by 3.2%",
-                "Margin concerns increased due to higher raw material costs",
-                "FY26 guidance marginally reduced"
-            ],
-            "alert_level": "Medium"
-        })
-        
-    return {"alerts": alerts}
+
+def _docket_row(item: dict) -> dict:
+    t = item["ticker"]
+    try:
+        b = record.bundle(t)
+    except Exception as e:
+        return {**item, "error": str(e)[:200]}
+    c = b["case"]
+    ev = b["seismo"]
+    last = ev[-1] if ev else None
+    today = date.today() if not c.get("fictional") else date.fromisoformat(c["fetched_at"][:10])
+    up = seismograph.upcoming(c)
+    f = b["forensics"]
+    return {
+        **item,
+        "name": (c.get("profile") or {}).get("name") or item.get("name"),
+        "price": (c.get("profile") or {}).get("price"),
+        "currency": (c.get("profile") or {}).get("currency"),
+        "next": up,
+        "days_to_next": (date.fromisoformat(up["date"]) - today).days if up else None,
+        "last": last,
+        "just_reported": bool(last and date.fromisoformat(last["date"]) >= today - timedelta(days=14)),
+        "beneish_flag": (f.get("beneish") or {}).get("flagged"),
+        "piotroski": (f.get("piotroski") or {}).get("score"),
+        "altman_zone": (f.get("altman") or {}).get("zone"),
+        "calls": len(b["calls"]),
+        "credibility": (b["ledger"] or {}).get("credibility"),
+        "fictional": c.get("fictional", False),
+    }
+
+
+@app.get("/api/docket")
+def docket():
+    items = store.watchlist()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        rows = list(ex.map(_docket_row, items))
+    return {"items": rows}
