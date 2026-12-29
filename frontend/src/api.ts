@@ -1,6 +1,7 @@
 import type { AskResult, Brief, CaseFile, DocketRow, Fact, Peers, SearchHit, Simulation, Testimony, TranscriptRecord, Verified } from './types'
 
-const BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') ?? ''
+const DEFAULT_BASE = import.meta.env.DEV ? '' : 'https://finance-ai-c1ps.onrender.com'
+const BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || DEFAULT_BASE).replace(/\/$/, '')
 
 export class ApiError extends Error {
   status: number

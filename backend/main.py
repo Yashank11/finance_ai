@@ -33,7 +33,7 @@ log = logging.getLogger("tell")
 app = FastAPI(title="Tell", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in os.getenv("TELL_ORIGINS", "http://localhost:5211,http://127.0.0.1:5211").split(",") if o.strip()],
+    allow_origins=[o.strip() for o in os.getenv("TELL_ORIGINS", "http://localhost:5211,http://127.0.0.1:5211,https://yashank11.github.io").split(",") if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
